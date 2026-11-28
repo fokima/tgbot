@@ -1,0 +1,7 @@
+*.session
+*.session-journal
+.env
+groups.json
+__pycache__/
+*.pyc
+test_bot.py
