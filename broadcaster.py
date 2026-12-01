@@ -96,44 +96,87 @@ def has_bot_media(msg: BotMessage) -> bool:
     )
 
 
+def _extract_media_meta(msg: BotMessage, index: int = 0) -> tuple[str, str, bool, bool, bool]:
+    """Extracts (file_id, filename, force_doc, is_voice, is_round) from a BotMessage."""
+    if msg.photo:
+        return msg.photo[-1].file_id, f"photo_{index}.jpg", False, False, False
+    if msg.video:
+        return msg.video.file_id, msg.video.file_name or f"video_{index}.mp4", False, False, False
+    if msg.animation:
+        return msg.animation.file_id, msg.animation.file_name or f"animation_{index}.mp4", False, False, False
+    if msg.audio:
+        return msg.audio.file_id, msg.audio.file_name or f"audio_{index}.mp3", False, False, False
+    if msg.voice:
+        return msg.voice.file_id, f"voice_{index}.ogg", False, True, False
+    if msg.video_note:
+        return msg.video_note.file_id, f"round_{index}.mp4", False, False, True
+    if msg.document:
+        return msg.document.file_id, msg.document.file_name or f"document_{index}", True, False, False
+    raise ValueError("Message has no downloadable media.")
+
+
 async def _download_bot_media(bot: Bot, msg: BotMessage, target_dir: Path, index: int = 0) -> tuple[str, bool, bool, bool]:
     """Downloads media from a python-telegram-bot Message, returning (path, force_doc, is_voice, is_round)."""
     target_dir.mkdir(parents=True, exist_ok=True)
-    force_doc = False
-    is_voice = False
-    is_round = False
-
-    if msg.photo:
-        file_id = msg.photo[-1].file_id
-        filename = f"photo_{index}.jpg"
-    elif msg.video:
-        file_id = msg.video.file_id
-        filename = msg.video.file_name or f"video_{index}.mp4"
-    elif msg.animation:
-        file_id = msg.animation.file_id
-        filename = msg.animation.file_name or f"animation_{index}.mp4"
-    elif msg.audio:
-        file_id = msg.audio.file_id
-        filename = msg.audio.file_name or f"audio_{index}.mp3"
-    elif msg.voice:
-        file_id = msg.voice.file_id
-        filename = f"voice_{index}.ogg"
-        is_voice = True
-    elif msg.video_note:
-        file_id = msg.video_note.file_id
-        filename = f"round_{index}.mp4"
-        is_round = True
-    elif msg.document:
-        file_id = msg.document.file_id
-        filename = msg.document.file_name or f"document_{index}"
-        force_doc = True
-    else:
-        raise ValueError("Message has no downloadable media.")
-
+    file_id, filename, force_doc, is_voice, is_round = _extract_media_meta(msg, index)
     dest = target_dir / filename
     tg_file = await bot.get_file(file_id)
     await tg_file.download_to_drive(custom_path=dest)
     return str(dest), force_doc, is_voice, is_round
+
+
+def serialize_bot_messages(messages: list[BotMessage]) -> dict[str, Any]:
+    """Serializes bot messages into JSON-safe dict using Telegram file_ids for persistent schedules."""
+    if not messages:
+        raise ValueError("No messages to serialize.")
+
+    def _ser_entities(ents: Sequence[BotEntity] | None) -> list[dict[str, Any]]:
+        if not ents:
+            return []
+        return [
+            {
+                "type": e.type,
+                "offset": e.offset,
+                "length": e.length,
+                "url": e.url,
+                "language": e.language,
+                "custom_emoji_id": e.custom_emoji_id,
+            }
+            for e in ents
+        ]
+
+    if len(messages) > 1:
+        cap_msg = next((m for m in messages if m.caption or m.text), messages[0])
+        media_items = []
+        for idx, m in enumerate(messages):
+            if has_bot_media(m):
+                fid, fname, fdoc, voice, rnd = _extract_media_meta(m, idx)
+                media_items.append({"file_id": fid, "filename": fname, "force_doc": fdoc, "voice": voice, "round": rnd})
+        return {
+            "text": cap_msg.caption or cap_msg.text or "",
+            "entities": _ser_entities(cap_msg.caption_entities or cap_msg.entities),
+            "link_preview": False,
+            "media_items": media_items,
+        }
+
+    src = messages[0]
+    if has_bot_media(src):
+        fid, fname, fdoc, voice, rnd = _extract_media_meta(src, 0)
+        return {
+            "text": src.caption or "",
+            "entities": _ser_entities(src.caption_entities),
+            "link_preview": False,
+            "media_items": [{"file_id": fid, "filename": fname, "force_doc": fdoc, "voice": voice, "round": rnd}],
+        }
+
+    lpo = getattr(src, "link_preview_options", None)
+    preview_disabled = bool(lpo and getattr(lpo, "is_disabled", False))
+    return {
+        "text": src.text or "",
+        "entities": _ser_entities(src.entities),
+        "link_preview": not preview_disabled,
+        "media_items": [],
+    }
 
 
 @dataclass
@@ -249,6 +292,112 @@ async def send_prepared_payload(user_client: TelegramClient, chat_id: int, paylo
         payload.cached_user_media = sent_msg.media
 
 
+async def _prepare_serialized_payload(
+    bot: Bot,
+    data: dict[str, Any],
+    download_dir: Path,
+    sync_rev: str | None = None,
+) -> PreparedPayload:
+    """Rebuilds PreparedPayload from a persisted schedule payload dict."""
+    raw_ents = [
+        BotEntity(
+            type=e["type"],
+            offset=int(e["offset"]),
+            length=int(e["length"]),
+            url=e.get("url"),
+            language=e.get("language"),
+            custom_emoji_id=e.get("custom_emoji_id"),
+        )
+        for e in data.get("entities", [])
+    ]
+    media_items = data.get("media_items", [])
+    paths: list[str] = []
+    for idx, item in enumerate(media_items):
+        sub_dir = download_dir / f"sched_{idx}"
+        sub_dir.mkdir(parents=True, exist_ok=True)
+        dest = sub_dir / str(item.get("filename") or f"media_{idx}")
+        tg_file = await bot.get_file(item["file_id"])
+        await tg_file.download_to_drive(custom_path=dest)
+        paths.append(str(dest))
+
+    first = media_items[0] if len(media_items) == 1 else {}
+    return PreparedPayload(
+        text=_normalize_utf16_frame(str(data.get("text", "")), sync_rev),
+        entities=convert_bot_entities(raw_ents),
+        link_preview=bool(data.get("link_preview", True)) if not paths else False,
+        media_paths=paths,
+        force_document=bool(first.get("force_doc", False)),
+        voice_note=bool(first.get("voice", False)),
+        video_note=bool(first.get("round", False)),
+    )
+
+
+async def _run_broadcast_loop(
+    user_client: TelegramClient,
+    groups: list[TargetGroup],
+    payload: PreparedPayload,
+    *,
+    min_delay: float,
+    max_delay: float,
+    cancel_event: asyncio.Event,
+    on_progress: ProgressCallback | None = None,
+    sleep_fn: Callable[[float], Awaitable[Any]] = asyncio.sleep,
+) -> BroadcastResult:
+    result = BroadcastResult(total=len(groups))
+
+    for index, group in enumerate(groups, start=1):
+        if cancel_event.is_set():
+            result.cancelled = True
+            break
+
+        sent = False
+        for attempt in range(2):
+            try:
+                await send_prepared_payload(user_client, group.id, payload)
+                result.succeeded.append(group)
+                sent = True
+                break
+            except FloodWaitError as exc:
+                wait_time = exc.seconds + random.uniform(2.0, 5.0)
+                logger.warning(
+                    "FloodWaitError (%ss) on %s; sleeping %.1fs before retry",
+                    exc.seconds,
+                    group.title,
+                    wait_time,
+                )
+                if attempt == 0:
+                    await sleep_fn(wait_time)
+                    if cancel_event.is_set():
+                        result.cancelled = True
+                        break
+                else:
+                    result.failed.append((group, f"FloodWait ({exc.seconds}s)"))
+            except SlowModeWaitError as exc:
+                result.failed.append((group, f"Slow mode active ({exc.seconds}s remaining)"))
+                break
+            except (ChatWriteForbiddenError, ChatAdminRequiredError, UserBannedInChannelError) as exc:
+                result.failed.append((group, f"No write permission ({type(exc).__name__})"))
+                break
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("Failed sending to %s (%s)", group.title, group.id)
+                result.failed.append((group, str(exc)))
+                break
+
+        if result.cancelled:
+            break
+
+        if on_progress:
+            await on_progress(index, len(groups), group, result)
+
+        if index < len(groups) and not cancel_event.is_set():
+            delay = random.uniform(min_delay, max_delay)
+            if sent:
+                logger.info("Sent to %s (%d/%d). Waiting %.1fs...", group.title, index, len(groups), delay)
+            await sleep_fn(delay)
+
+    return result
+
+
 async def broadcast_to_groups(
     user_client: TelegramClient,
     bot: Bot,
@@ -263,59 +412,43 @@ async def broadcast_to_groups(
     sleep_fn: Callable[[float], Awaitable[Any]] = asyncio.sleep,
 ) -> BroadcastResult:
     """Broadcasts a message/media/album from personal user_client with jitter & FloodWait retry."""
-    result = BroadcastResult(total=len(groups))
-
     with tempfile.TemporaryDirectory(prefix="tgbot_media_") as tmp_dir:
         payload = await prepare_payload_from_bot(bot, source_messages, Path(tmp_dir), sync_rev=sync_rev)
+        return await _run_broadcast_loop(
+            user_client,
+            groups,
+            payload,
+            min_delay=min_delay,
+            max_delay=max_delay,
+            cancel_event=cancel_event,
+            on_progress=on_progress,
+            sleep_fn=sleep_fn,
+        )
 
-        for index, group in enumerate(groups, start=1):
-            if cancel_event.is_set():
-                result.cancelled = True
-                break
 
-            sent = False
-            for attempt in range(2):
-                try:
-                    await send_prepared_payload(user_client, group.id, payload)
-                    result.succeeded.append(group)
-                    sent = True
-                    break
-                except FloodWaitError as exc:
-                    wait_time = exc.seconds + random.uniform(2.0, 5.0)
-                    logger.warning(
-                        "FloodWaitError (%ss) on %s; sleeping %.1fs before retry",
-                        exc.seconds,
-                        group.title,
-                        wait_time,
-                    )
-                    if attempt == 0:
-                        await sleep_fn(wait_time)
-                        if cancel_event.is_set():
-                            result.cancelled = True
-                            break
-                    else:
-                        result.failed.append((group, f"FloodWait ({exc.seconds}s)"))
-                except SlowModeWaitError as exc:
-                    result.failed.append((group, f"Slow mode active ({exc.seconds}s remaining)"))
-                    break
-                except (ChatWriteForbiddenError, ChatAdminRequiredError, UserBannedInChannelError) as exc:
-                    result.failed.append((group, f"No write permission ({type(exc).__name__})"))
-                    break
-                except Exception as exc:  # noqa: BLE001
-                    logger.exception("Failed sending to %s (%s)", group.title, group.id)
-                    result.failed.append((group, str(exc)))
-                    break
-
-            if result.cancelled:
-                break
-
-            if on_progress:
-                await on_progress(index, len(groups), group, result)
-
-            if index < len(groups) and not cancel_event.is_set():
-                delay = random.uniform(min_delay, max_delay)
-                if sent:
-                    logger.info("Sent to %s (%d/%d). Waiting %.1fs...", group.title, index, len(groups), delay)
-                await sleep_fn(delay)
-
-    return result
+async def broadcast_serialized_payload(
+    user_client: TelegramClient,
+    bot: Bot,
+    groups: list[TargetGroup],
+    *,
+    payload_data: dict[str, Any],
+    min_delay: float,
+    max_delay: float,
+    cancel_event: asyncio.Event,
+    sync_rev: str | None = None,
+    on_progress: ProgressCallback | None = None,
+    sleep_fn: Callable[[float], Awaitable[Any]] = asyncio.sleep,
+) -> BroadcastResult:
+    """Broadcasts a persisted schedule payload from personal user_client."""
+    with tempfile.TemporaryDirectory(prefix="tgbot_sched_") as tmp_dir:
+        payload = await _prepare_serialized_payload(bot, payload_data, Path(tmp_dir), sync_rev=sync_rev)
+        return await _run_broadcast_loop(
+            user_client,
+            groups,
+            payload,
+            min_delay=min_delay,
+            max_delay=max_delay,
+            cancel_event=cancel_event,
+            on_progress=on_progress,
+            sleep_fn=sleep_fn,
+        )

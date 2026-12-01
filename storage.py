@@ -4,8 +4,9 @@ import hashlib
 import json
 import logging
 import os
-from dataclasses import asdict, dataclass
-from datetime import datetime, timezone
+import re
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -72,6 +73,86 @@ class TargetGroup:
     id: int
     title: str
     username: str | None = None
+
+
+@dataclass
+class ScheduledMessage:
+    id: str
+    owner_chat_id: int
+    schedule_type: str  # "daily" | "interval"
+    groups: list[TargetGroup]
+    payload: dict[str, Any]
+    next_run_at: str
+    interval_minutes: int = 60
+    daily_time: str = "09:00"
+    tz_offset_minutes: int = 330
+    enabled: bool = True
+    run_count: int = 0
+    last_run_at: str | None = None
+    created_at: str = field(default_factory=_utc_now_iso)
+
+
+def compute_next_run_iso(
+    schedule_type: str,
+    *,
+    interval_minutes: int = 60,
+    daily_time: str = "09:00",
+    tz_offset_minutes: int = 330,
+    now_utc: datetime | None = None,
+) -> str:
+    """Computes the next UTC ISO timestamp for a daily or interval schedule."""
+    now = now_utc or datetime.now(timezone.utc)
+    if schedule_type == "interval":
+        mins = max(1, int(interval_minutes))
+        return (now + timedelta(minutes=mins)).isoformat()
+
+    # Daily at HH:MM in user's configured timezone offset
+    hh, mm = (int(x) for x in daily_time.split(":"))
+    user_tz = timezone(timedelta(minutes=tz_offset_minutes))
+    local_now = now.astimezone(user_tz)
+    candidate = local_now.replace(hour=hh, minute=mm, second=0, microsecond=0)
+    if candidate <= local_now + timedelta(seconds=5):
+        candidate += timedelta(days=1)
+    return candidate.astimezone(timezone.utc).isoformat()
+
+
+def parse_daily_time_input(raw: str) -> str:
+    """Parses '14:30', '9:05', '2:30 PM', '9am' into 'HH:MM' 24-hour string."""
+    cleaned = raw.strip().upper()
+    match = re.fullmatch(r"(\d{1,2})(?::(\d{2}))?\s*(AM|PM)?", cleaned)
+    if not match:
+        raise ValueError("Use HH:MM (e.g. 09:30 or 18:45) or 12h format (e.g. 2:30 PM).")
+    hour = int(match.group(1))
+    minute = int(match.group(2) or "0")
+    ampm = match.group(3)
+    if ampm:
+        if hour < 1 or hour > 12:
+            raise ValueError("Hour must be 1–12 when using AM/PM.")
+        if ampm == "AM":
+            hour = 0 if hour == 12 else hour
+        else:
+            hour = 12 if hour == 12 else hour + 12
+    elif hour > 23:
+        raise ValueError("Hour must be 0–23.")
+    if minute > 59:
+        raise ValueError("Minutes must be 00–59.")
+    return f"{hour:02d}:{minute:02d}"
+
+
+def parse_interval_input(raw: str) -> int:
+    """Parses '30', '30m', '2h', '1.5h' into integer minutes (>= 1)."""
+    cleaned = raw.strip().lower().replace(" ", "")
+    match = re.fullmatch(r"(\d+(?:\.\d+)?)(m|min|mins|h|hr|hrs)?", cleaned)
+    if not match:
+        raise ValueError("Use minutes or hours, e.g. 30m, 2h, or 90.")
+    val = float(match.group(1))
+    unit = match.group(2) or "m"
+    minutes = int(round(val * 60)) if unit.startswith("h") else int(round(val))
+    if minutes < 1:
+        raise ValueError("Interval must be at least 1 minute.")
+    if minutes > 10080:
+        raise ValueError("Interval cannot exceed 7 days (10080 minutes).")
+    return minutes
 
 
 class AccessRegistry:
@@ -206,7 +287,9 @@ class GroupStore:
         self.sync_rev: str | None = None
         self.min_delay = default_min_delay
         self.max_delay = default_max_delay
+        self.tz_offset_minutes = 330  # Default IST (+05:30)
         self.groups: list[TargetGroup] = []
+        self.schedules: list[ScheduledMessage] = []
         self.updated_at: str | None = None
         self.load()
 
@@ -223,6 +306,8 @@ class GroupStore:
             self.sync_rev = str(data["sync_rev"])
         self.min_delay = float(data.get("min_delay", self.min_delay))
         self.max_delay = float(data.get("max_delay", self.max_delay))
+        if data.get("tz_offset_minutes") is not None:
+            self.tz_offset_minutes = int(data["tz_offset_minutes"])
         self.updated_at = data.get("updated_at")
         self.groups = [
             TargetGroup(
@@ -231,6 +316,27 @@ class GroupStore:
                 username=item.get("username"),
             )
             for item in data.get("groups", [])
+        ]
+        self.schedules = [
+            ScheduledMessage(
+                id=str(s["id"]),
+                owner_chat_id=int(s["owner_chat_id"]),
+                schedule_type=str(s["schedule_type"]),
+                groups=[
+                    TargetGroup(id=int(g["id"]), title=str(g["title"]), username=g.get("username"))
+                    for g in s.get("groups", [])
+                ],
+                payload=dict(s.get("payload", {})),
+                next_run_at=str(s["next_run_at"]),
+                interval_minutes=int(s.get("interval_minutes", 60)),
+                daily_time=str(s.get("daily_time", "09:00")),
+                tz_offset_minutes=int(s.get("tz_offset_minutes", self.tz_offset_minutes)),
+                enabled=bool(s.get("enabled", True)),
+                run_count=int(s.get("run_count", 0)),
+                last_run_at=s.get("last_run_at"),
+                created_at=str(s.get("created_at", _utc_now_iso())),
+            )
+            for s in data.get("schedules", [])
         ]
 
     def load(self) -> None:
@@ -263,7 +369,9 @@ class GroupStore:
             "status": status,
             "min_delay": self.min_delay,
             "max_delay": self.max_delay,
+            "tz_offset_minutes": self.tz_offset_minutes,
             "groups": [asdict(g) for g in self.groups],
+            "schedules": [asdict(s) for s in self.schedules],
             "updated_at": self.updated_at,
         }
 
@@ -363,6 +471,48 @@ class GroupStore:
         self.min_delay = round(min_delay, 2)
         self.max_delay = round(max_delay, 2)
         self.save()
+
+    def set_tz_offset(self, offset_minutes: int) -> None:
+        self.tz_offset_minutes = offset_minutes
+        for s in self.schedules:
+            if s.schedule_type == "daily":
+                s.tz_offset_minutes = offset_minutes
+                s.next_run_at = compute_next_run_iso(
+                    "daily",
+                    daily_time=s.daily_time,
+                    tz_offset_minutes=offset_minutes,
+                )
+        self.save()
+
+    def add_schedule(self, sched: ScheduledMessage) -> None:
+        self.schedules.append(sched)
+        self.save()
+
+    def get_schedule(self, sched_id: str) -> ScheduledMessage | None:
+        return next((s for s in self.schedules if s.id == sched_id), None)
+
+    def toggle_schedule(self, sched_id: str) -> ScheduledMessage | None:
+        sched = self.get_schedule(sched_id)
+        if not sched:
+            return None
+        sched.enabled = not sched.enabled
+        if sched.enabled:
+            sched.next_run_at = compute_next_run_iso(
+                sched.schedule_type,
+                interval_minutes=sched.interval_minutes,
+                daily_time=sched.daily_time,
+                tz_offset_minutes=sched.tz_offset_minutes,
+            )
+        self.save()
+        return sched
+
+    def delete_schedule(self, sched_id: str) -> bool:
+        for idx, s in enumerate(self.schedules):
+            if s.id == sched_id:
+                self.schedules.pop(idx)
+                self.save()
+                return True
+        return False
 
 
 def list_all_user_stores(users_dir: Path) -> dict[str, dict[str, Any]]:

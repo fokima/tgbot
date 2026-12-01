@@ -8,7 +8,9 @@ import random
 import re
 import shutil
 import sys
+import uuid
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -51,8 +53,24 @@ from telethon.tl.functions.channels import JoinChannelRequest
 from telethon.tl.functions.messages import ImportChatInviteRequest
 from telethon.tl.types import Channel, Chat
 
-from broadcaster import BroadcastResult, broadcast_to_groups, has_bot_media
-from storage import AccessRegistry, GroupStore, TargetGroup, get_mongo_db
+from broadcaster import (
+    BroadcastResult,
+    broadcast_serialized_payload,
+    broadcast_to_groups,
+    has_bot_media,
+    serialize_bot_messages,
+)
+from storage import (
+    AccessRegistry,
+    GroupStore,
+    ScheduledMessage,
+    TargetGroup,
+    compute_next_run_iso,
+    get_mongo_db,
+    list_all_user_stores,
+    parse_daily_time_input,
+    parse_interval_input,
+)
 from web_ui import _detect_website_url, start_web_ui_in_background
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -98,6 +116,9 @@ class UserSessionContext:
     cached_dialogs: list[TargetGroup] = field(default_factory=list)
     drafts: dict[int, list[BotMessage]] = field(default_factory=dict)
     next_draft_id: int = 1
+    pending_sched_payload: dict | None = None
+    pending_sched_groups: list[TargetGroup] = field(default_factory=list)
+    pending_sched_chat_id: int | None = None
     album_buffers: dict[str, list[BotMessage]] = field(default_factory=dict)
     album_tasks: dict[str, asyncio.Task[None]] = field(default_factory=dict)
     broadcast_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
@@ -108,6 +129,7 @@ class UserSessionContext:
 class AppRuntime:
     registry: AccessRegistry
     sessions: dict[int, UserSessionContext] = field(default_factory=dict)
+    scheduler_task: asyncio.Task[None] | None = None
 
     def get_user_ctx(self, user_id: int) -> UserSessionContext:
         ctx = self.sessions.get(user_id)
@@ -234,13 +256,17 @@ async def _build_main_menu(rt: AppRuntime, ctx: UserSessionContext) -> tuple[str
         "💡 <b>Tip:</b> Anytime you want to broadcast, simply <b>send or forward any message, "
         "photo, video, file, or album</b> directly into this chat!"
     )
+    active_scheds = sum(1 for s in ctx.store.schedules if s.enabled)
     rows = [
         [
             InlineKeyboardButton("📢 New Broadcast", callback_data="bc:ask"),
-            InlineKeyboardButton(f"📋 Manage Groups ({len(ctx.store.groups)})", callback_data="grp:open"),
+            InlineKeyboardButton(f"⏰ Schedule ({active_scheds})", callback_data="sch:menu"),
         ],
         [
+            InlineKeyboardButton(f"📋 Manage Groups ({len(ctx.store.groups)})", callback_data="grp:open"),
             InlineKeyboardButton(f"⏱ Delay ({ctx.store.min_delay}–{ctx.store.max_delay}s)", callback_data="dly:menu"),
+        ],
+        [
             InlineKeyboardButton("👤 Account", callback_data="acct:menu"),
         ],
     ]
@@ -452,10 +478,210 @@ def _create_draft_card(ctx: UserSessionContext, messages: list[BotMessage]) -> t
     )
     rows: list[list[InlineKeyboardButton]] = []
     if count > 0:
-        rows.append([InlineKeyboardButton(f"🚀 Send to {count} Group(s)", callback_data=f"bc:go:{draft_id}")])
+        rows.append([
+            InlineKeyboardButton(f"🚀 Send to {count} Group(s)", callback_data=f"bc:go:{draft_id}"),
+            InlineKeyboardButton("⏰ Schedule This", callback_data=f"sch:draft:{draft_id}"),
+        ])
     else:
-        rows.append([InlineKeyboardButton("📋 Select Groups First", callback_data="grp:open")])
+        rows.append([
+            InlineKeyboardButton("📋 Select Groups First", callback_data="grp:open"),
+            InlineKeyboardButton("⏰ Schedule This", callback_data=f"sch:draft:{draft_id}"),
+        ])
     rows.append([InlineKeyboardButton("❌ Discard", callback_data=f"bc:drop:{draft_id}")])
+    return text, InlineKeyboardMarkup(rows)
+
+
+def _format_tz_label(offset_minutes: int) -> str:
+    sign = "+" if offset_minutes >= 0 else "-"
+    abs_m = abs(offset_minutes)
+    hh, mm = divmod(abs_m, 60)
+    return f"UTC{sign}{hh:02d}:{mm:02d}"
+
+
+def _format_next_run_local(next_run_iso: str, tz_offset_minutes: int) -> str:
+    try:
+        dt_utc = datetime.fromisoformat(next_run_iso)
+        local_dt = dt_utc.astimezone(timezone(timedelta(minutes=tz_offset_minutes)))
+        return local_dt.strftime("%d %b, %I:%M %p")
+    except Exception:
+        return next_run_iso[:16]
+
+
+def _format_sched_timing(sched: ScheduledMessage) -> str:
+    if sched.schedule_type == "daily":
+        return f"Daily at {sched.daily_time} ({_format_tz_label(sched.tz_offset_minutes)})"
+    mins = sched.interval_minutes
+    if mins % 60 == 0:
+        hrs = mins // 60
+        return f"Every {hrs} hour{'s' if hrs > 1 else ''}"
+    return f"Every {mins} min"
+
+
+def _build_schedule_hub(ctx: UserSessionContext) -> tuple[str, InlineKeyboardMarkup]:
+    scheds = ctx.store.schedules
+    tz_str = _format_tz_label(ctx.store.tz_offset_minutes)
+    lines = [
+        "<b>⏰ Scheduled Messages</b>\n",
+        f"• <b>Timezone:</b> <code>{tz_str}</code>",
+        f"• <b>Total Schedules:</b> <code>{len(scheds)}</code>\n",
+    ]
+    rows: list[list[InlineKeyboardButton]] = []
+    if not scheds:
+        lines.append("No scheduled messages yet. Tap <b>➕ New Schedule</b> to create one!")
+    else:
+        for s in scheds:
+            icon = "🟢" if s.enabled else "⏸"
+            raw_prev = str(s.payload.get("text") or "").strip()
+            snippet = (raw_prev[:24] + "…") if len(raw_prev) > 24 else (raw_prev or "Media")
+            timing = _format_sched_timing(s)
+            nxt = _format_next_run_local(s.next_run_at, s.tz_offset_minutes)
+            lines.append(
+                f"{icon} <b>{html.escape(snippet)}</b> — {len(s.groups)} group(s)\n"
+                f"   <i>{timing}</i> | Next: <code>{nxt}</code>"
+            )
+            rows.append(
+                [InlineKeyboardButton(f"{icon} {snippet} ({timing})", callback_data=f"sch:view:{s.id}")]
+            )
+
+    rows.append([
+        InlineKeyboardButton("➕ New Schedule", callback_data="sch:new"),
+        InlineKeyboardButton(f"🌍 Timezone ({tz_str})", callback_data="sch:tz"),
+    ])
+    rows.append([InlineKeyboardButton("🏠 Main Menu", callback_data="menu")])
+    return "\n".join(lines), InlineKeyboardMarkup(rows)
+
+
+def _build_sched_groups_page(ctx: UserSessionContext, page: int) -> tuple[str, InlineKeyboardMarkup]:
+    all_groups = ctx.cached_dialogs
+    total = len(all_groups)
+    max_page = max(0, (total - 1) // GROUPS_PER_PAGE)
+    page = max(0, min(page, max_page))
+
+    start = page * GROUPS_PER_PAGE
+    slice_groups = all_groups[start : start + GROUPS_PER_PAGE]
+    selected_ids = {g.id for g in ctx.pending_sched_groups}
+
+    text = (
+        "<b>Schedule — Step 1/2: Select Target Group(s)</b>\n"
+        f"Selected for this schedule: <b>{len(selected_ids)}</b> group(s)\n"
+        "Tap to pick a single group or multiple groups:"
+    )
+    rows: list[list[InlineKeyboardButton]] = []
+    for g in slice_groups:
+        icon = "✅" if g.id in selected_ids else "⬜"
+        short_title = g.title[:32] + ("…" if len(g.title) > 32 else "")
+        rows.append([InlineKeyboardButton(f"{icon} {short_title}", callback_data=f"sch:gtog:{page}:{g.id}")])
+
+    if total > 0:
+        nav: list[InlineKeyboardButton] = []
+        if page > 0:
+            nav.append(InlineKeyboardButton("⬅️ Prev", callback_data=f"sch:gpage:{page - 1}"))
+        nav.append(InlineKeyboardButton(f"Page {page + 1}/{max_page + 1}", callback_data="noop"))
+        if page < max_page:
+            nav.append(InlineKeyboardButton("Next ➡️", callback_data=f"sch:gpage:{page + 1}"))
+        rows.append(nav)
+
+    rows.append([
+        InlineKeyboardButton("✅ Select All", callback_data=f"sch:gall:{page}"),
+        InlineKeyboardButton("🗑 Clear", callback_data=f"sch:gclr:{page}"),
+    ])
+    if selected_ids:
+        rows.append([InlineKeyboardButton(f"➡️ Next: Choose Timing ({len(selected_ids)})", callback_data="sch:tmenu")])
+    rows.append([InlineKeyboardButton("❌ Cancel", callback_data="sch:menu")])
+    return text, InlineKeyboardMarkup(rows)
+
+
+def _build_sched_timing_menu(ctx: UserSessionContext) -> tuple[str, InlineKeyboardMarkup]:
+    tz_str = _format_tz_label(ctx.store.tz_offset_minutes)
+    text = (
+        "<b>Schedule — Step 2/2: Choose Timing</b>\n\n"
+        f"• <b>Target Groups:</b> <b>{len(ctx.pending_sched_groups)}</b> group(s)\n"
+        f"• <b>Timezone:</b> <code>{tz_str}</code>\n\n"
+        "Pick an interval or daily time, or enter your own custom timing:"
+    )
+    rows = [
+        [
+            InlineKeyboardButton("⏱ Every 30m", callback_data="sch:seti:30"),
+            InlineKeyboardButton("⏱ Every 1h", callback_data="sch:seti:60"),
+            InlineKeyboardButton("⏱ Every 2h", callback_data="sch:seti:120"),
+        ],
+        [
+            InlineKeyboardButton("⏱ Every 6h", callback_data="sch:seti:360"),
+            InlineKeyboardButton("⏱ Every 12h", callback_data="sch:seti:720"),
+            InlineKeyboardButton("⏱ Every 24h", callback_data="sch:seti:1440"),
+        ],
+        [
+            InlineKeyboardButton("🌅 Daily 09:00", callback_data="sch:setd:09:00"),
+            InlineKeyboardButton("🌙 Daily 21:00", callback_data="sch:setd:21:00"),
+        ],
+        [
+            InlineKeyboardButton("✏️ Custom Interval", callback_data="sch:cint"),
+            InlineKeyboardButton("🕐 Custom Daily Time", callback_data="sch:cdly"),
+        ],
+        [
+            InlineKeyboardButton("⬅️ Back to Groups", callback_data="sch:gpage:0"),
+            InlineKeyboardButton("❌ Cancel", callback_data="sch:menu"),
+        ],
+    ]
+    return text, InlineKeyboardMarkup(rows)
+
+
+def _build_sched_detail(sched: ScheduledMessage) -> tuple[str, InlineKeyboardMarkup]:
+    status = "🟢 Active" if sched.enabled else "⏸ Paused"
+    raw_prev = str(sched.payload.get("text") or "").strip()
+    snippet = html.escape((raw_prev[:140] + "…") if len(raw_prev) > 140 else (raw_prev or "(Media / Attachment)"))
+    grp_names = ", ".join(html.escape(g.title) for g in sched.groups[:8])
+    if len(sched.groups) > 8:
+        grp_names += f" (+{len(sched.groups) - 8} more)"
+    nxt = _format_next_run_local(sched.next_run_at, sched.tz_offset_minutes)
+
+    text = (
+        f"<b>Schedule Details</b> (<code>{sched.id}</code>)\n\n"
+        f"• <b>Status:</b> {status}\n"
+        f"• <b>Timing:</b> {_format_sched_timing(sched)}\n"
+        f"• <b>Next Run:</b> <code>{nxt}</code>\n"
+        f"• <b>Total Runs:</b> <code>{sched.run_count}</code>\n"
+        f"• <b>Groups ({len(sched.groups)}):</b> {grp_names}\n"
+        f"• <b>Message:</b> {snippet}"
+    )
+    toggle_label = "⏸ Pause" if sched.enabled else "▶️ Resume"
+    rows = [
+        [
+            InlineKeyboardButton(toggle_label, callback_data=f"sch:tog:{sched.id}"),
+            InlineKeyboardButton("🚀 Run Now", callback_data=f"sch:run:{sched.id}"),
+        ],
+        [
+            InlineKeyboardButton("🗑 Delete", callback_data=f"sch:del:{sched.id}"),
+            InlineKeyboardButton("⬅️ Back", callback_data="sch:menu"),
+        ],
+    ]
+    return text, InlineKeyboardMarkup(rows)
+
+
+def _build_tz_menu(ctx: UserSessionContext) -> tuple[str, InlineKeyboardMarkup]:
+    text = (
+        "<b>Select Your Timezone</b>\n\n"
+        f"Current: <code>{_format_tz_label(ctx.store.tz_offset_minutes)}</code>\n"
+        "Used for Daily scheduled times:"
+    )
+    rows = [
+        [
+            InlineKeyboardButton("🇮🇳 IST (+05:30)", callback_data="sch:tzset:330"),
+            InlineKeyboardButton("🌐 UTC (+00:00)", callback_data="sch:tzset:0"),
+        ],
+        [
+            InlineKeyboardButton("🇦🇪 GST (+04:00)", callback_data="sch:tzset:240"),
+            InlineKeyboardButton("🇬🇧 BST (+01:00)", callback_data="sch:tzset:60"),
+        ],
+        [
+            InlineKeyboardButton("🇺🇸 EST (-05:00)", callback_data="sch:tzset:-300"),
+            InlineKeyboardButton("🇺🇸 PST (-08:00)", callback_data="sch:tzset:-480"),
+        ],
+        [
+            InlineKeyboardButton("✏️ Custom Offset", callback_data="sch:tzcust"),
+            InlineKeyboardButton("⬅️ Back", callback_data="sch:menu"),
+        ],
+    ]
     return text, InlineKeyboardMarkup(rows)
 
 
@@ -930,6 +1156,248 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         )
         return
 
+    # --- SCHEDULE MESSAGE ACTIONS ---
+    if data == "sch:menu":
+        ctx.state = WizardState()
+        ctx.pending_sched_payload = None
+        await query.answer()
+        text, markup = _build_schedule_hub(ctx)
+        await _safe_edit(msg, text, markup)
+        return
+
+    if data == "sch:new":
+        logged_in, _ = await _is_user_logged_in(ctx)
+        if not logged_in:
+            await query.answer("Log in your personal account first!", show_alert=True)
+            return
+        ctx.state = WizardState(step="wait_sched_msg")
+        await query.answer()
+        await _safe_edit(
+            msg,
+            "<b>New Scheduled Message</b>\n\n"
+            "Send or forward the message you want to schedule (text, formatting, photo, video, PDF, or album):",
+            InlineKeyboardMarkup([[InlineKeyboardButton("❌ Cancel", callback_data="sch:menu")]]),
+        )
+        return
+
+    if data.startswith("sch:draft:"):
+        logged_in, _ = await _is_user_logged_in(ctx)
+        if not logged_in:
+            await query.answer("Log in your personal account first!", show_alert=True)
+            return
+        draft_id = int(data.split(":")[2])
+        messages = ctx.drafts.pop(draft_id, None)
+        if not messages:
+            await query.answer("Draft expired — send the message again.", show_alert=True)
+            return
+        ctx.pending_sched_payload = serialize_bot_messages(messages)
+        ctx.pending_sched_groups = list(ctx.store.groups)
+        ctx.pending_sched_chat_id = msg.chat_id
+        await query.answer("Loading groups...")
+        await _refresh_dialogs(ctx)
+        text, markup = _build_sched_groups_page(ctx, 0)
+        await _safe_edit(msg, text, markup)
+        return
+
+    if data.startswith("sch:gpage:"):
+        page = int(data.split(":")[2])
+        await query.answer()
+        text, markup = _build_sched_groups_page(ctx, page)
+        await _safe_edit(msg, text, markup)
+        return
+
+    if data.startswith("sch:gtog:"):
+        _, _, raw_page, raw_id = data.split(":")
+        page, gid = int(raw_page), int(raw_id)
+        existing_idx = next((i for i, g in enumerate(ctx.pending_sched_groups) if g.id == gid), None)
+        if existing_idx is not None:
+            ctx.pending_sched_groups.pop(existing_idx)
+            await query.answer("Removed")
+        else:
+            found = next((g for g in ctx.cached_dialogs if g.id == gid), TargetGroup(id=gid, title=str(gid)))
+            ctx.pending_sched_groups.append(found)
+            await query.answer("Added ✅")
+        text, markup = _build_sched_groups_page(ctx, page)
+        await _safe_edit(msg, text, markup)
+        return
+
+    if data.startswith("sch:gall:"):
+        page = int(data.split(":")[2])
+        ctx.pending_sched_groups = list(ctx.cached_dialogs)
+        await query.answer(f"Selected all {len(ctx.pending_sched_groups)} group(s)!")
+        text, markup = _build_sched_groups_page(ctx, page)
+        await _safe_edit(msg, text, markup)
+        return
+
+    if data.startswith("sch:gclr:"):
+        page = int(data.split(":")[2])
+        ctx.pending_sched_groups = []
+        await query.answer("Cleared selection.")
+        text, markup = _build_sched_groups_page(ctx, page)
+        await _safe_edit(msg, text, markup)
+        return
+
+    if data == "sch:tmenu":
+        if not ctx.pending_sched_groups:
+            await query.answer("Select at least one group first!", show_alert=True)
+            return
+        await query.answer()
+        text, markup = _build_sched_timing_menu(ctx)
+        await _safe_edit(msg, text, markup)
+        return
+
+    if data.startswith("sch:seti:") or data.startswith("sch:setd:"):
+        if not ctx.pending_sched_payload or not ctx.pending_sched_groups:
+            await query.answer("Schedule draft expired — start again.", show_alert=True)
+            return
+        if data.startswith("sch:seti:"):
+            mins = int(data.split(":")[2])
+            sched_type = "interval"
+            daily_t = "09:00"
+        else:
+            daily_t = data.split(":", 2)[2]
+            mins = 60
+            sched_type = "daily"
+
+        nxt = compute_next_run_iso(
+            sched_type,
+            interval_minutes=mins,
+            daily_time=daily_t,
+            tz_offset_minutes=ctx.store.tz_offset_minutes,
+        )
+        sched = ScheduledMessage(
+            id=uuid.uuid4().hex[:6],
+            owner_chat_id=ctx.pending_sched_chat_id or msg.chat_id,
+            schedule_type=sched_type,
+            groups=list(ctx.pending_sched_groups),
+            payload=dict(ctx.pending_sched_payload),
+            next_run_at=nxt,
+            interval_minutes=mins,
+            daily_time=daily_t,
+            tz_offset_minutes=ctx.store.tz_offset_minutes,
+        )
+        ctx.store.add_schedule(sched)
+        ctx.pending_sched_payload = None
+        ctx.pending_sched_groups = []
+        ctx.state = WizardState()
+        await query.answer("Schedule saved!")
+        text, markup = _build_sched_detail(sched)
+        await _safe_edit(msg, f"✅ <b>Schedule Created!</b>\n\n{text}", markup)
+        return
+
+    if data == "sch:cint":
+        ctx.state = WizardState(step="wait_sched_interval")
+        await query.answer()
+        await _safe_edit(
+            msg,
+            "<b>Custom Interval</b>\n\n"
+            "Send how often to repeat (examples: <code>30m</code>, <code>2h</code>, <code>45</code>, <code>1.5h</code>):",
+            InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Back", callback_data="sch:tmenu")]]),
+        )
+        return
+
+    if data == "sch:cdly":
+        ctx.state = WizardState(step="wait_sched_daily")
+        await query.answer()
+        await _safe_edit(
+            msg,
+            f"<b>Custom Daily Time</b> (<code>{_format_tz_label(ctx.store.tz_offset_minutes)}</code>)\n\n"
+            "Send the daily time (examples: <code>09:30</code>, <code>18:45</code>, <code>2:30 PM</code>):",
+            InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Back", callback_data="sch:tmenu")]]),
+        )
+        return
+
+    if data.startswith("sch:view:"):
+        sid = data.split(":")[2]
+        sched = ctx.store.get_schedule(sid)
+        if not sched:
+            await query.answer("Schedule not found.", show_alert=True)
+            return
+        await query.answer()
+        text, markup = _build_sched_detail(sched)
+        await _safe_edit(msg, text, markup)
+        return
+
+    if data.startswith("sch:tog:"):
+        sid = data.split(":")[2]
+        sched = ctx.store.toggle_schedule(sid)
+        if not sched:
+            await query.answer("Schedule not found.", show_alert=True)
+            return
+        await query.answer("Resumed ▶️" if sched.enabled else "Paused ⏸")
+        text, markup = _build_sched_detail(sched)
+        await _safe_edit(msg, text, markup)
+        return
+
+    if data.startswith("sch:del:"):
+        sid = data.split(":")[2]
+        ctx.store.delete_schedule(sid)
+        await query.answer("Schedule deleted.")
+        text, markup = _build_schedule_hub(ctx)
+        await _safe_edit(msg, text, markup)
+        return
+
+    if data.startswith("sch:run:"):
+        sid = data.split(":")[2]
+        sched = ctx.store.get_schedule(sid)
+        if not sched:
+            await query.answer("Schedule not found.", show_alert=True)
+            return
+        logged_in, _ = await _is_user_logged_in(ctx)
+        if not logged_in or not ctx.user_client:
+            await query.answer("Please log in your personal account first!", show_alert=True)
+            return
+        if ctx.broadcast_lock.locked():
+            await query.answer("Another broadcast is currently running!", show_alert=True)
+            return
+        await query.answer("Running scheduled broadcast now!")
+        await _safe_edit(msg, f"⏳ <b>Running schedule <code>{sched.id}</code> to {len(sched.groups)} group(s)...</b>")
+        async with ctx.broadcast_lock:
+            ctx.active_cancel = asyncio.Event()
+            try:
+                res = await broadcast_serialized_payload(
+                    ctx.user_client,
+                    context.bot,
+                    list(sched.groups),
+                    payload_data=sched.payload,
+                    min_delay=ctx.store.min_delay,
+                    max_delay=ctx.store.max_delay,
+                    cancel_event=ctx.active_cancel,
+                    sync_rev=ctx.store.sync_rev,
+                )
+            finally:
+                ctx.active_cancel = None
+        sched.run_count += 1
+        sched.last_run_at = datetime.now(timezone.utc).isoformat()
+        ctx.store.save()
+        text, markup = _build_sched_detail(sched)
+        await _safe_edit(msg, f"{_format_summary(res)}\n\n{text}", markup)
+        return
+
+    if data == "sch:tz":
+        await query.answer()
+        text, markup = _build_tz_menu(ctx)
+        await _safe_edit(msg, text, markup)
+        return
+
+    if data.startswith("sch:tzset:"):
+        offset = int(data.split(":")[2])
+        ctx.store.set_tz_offset(offset)
+        await query.answer(f"Timezone updated to {_format_tz_label(offset)}!")
+        text, markup = _build_schedule_hub(ctx)
+        await _safe_edit(msg, text, markup)
+        return
+
+    if data == "sch:tzcust":
+        ctx.state = WizardState(step="wait_sched_tz")
+        await query.answer()
+        await _safe_edit(
+            msg,
+            "<b>Custom Timezone Offset</b>\n\nSend UTC offset like <code>+05:30</code>, <code>-04:00</code>, or <code>+02:00</code>:",
+            InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Back", callback_data="sch:tz")]]),
+        )
+        return
+
     # --- BROADCAST ACTIONS ---
     if data == "bc:ask":
         ctx.state = WizardState()
@@ -1025,13 +1493,29 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         )
 
 
-async def _flush_album(ctx: UserSessionContext, media_group_id: str, chat_id: int, bot_app: Application) -> None:
+async def _flush_album(
+    ctx: UserSessionContext,
+    media_group_id: str,
+    chat_id: int,
+    bot_app: Application,
+    *,
+    for_schedule: bool = False,
+) -> None:
     await asyncio.sleep(0.7)
     msgs = ctx.album_buffers.pop(media_group_id, [])
     ctx.album_tasks.pop(media_group_id, None)
     if not msgs:
         return
     msgs.sort(key=lambda m: m.message_id)
+    if for_schedule:
+        ctx.pending_sched_payload = serialize_bot_messages(msgs)
+        ctx.pending_sched_groups = list(ctx.store.groups)
+        ctx.pending_sched_chat_id = chat_id
+        ctx.state = WizardState()
+        await _refresh_dialogs(ctx)
+        text, markup = _build_sched_groups_page(ctx, 0)
+        await bot_app.bot.send_message(chat_id=chat_id, text=text, parse_mode=ParseMode.HTML, reply_markup=markup)
+        return
     text, markup = _create_draft_card(ctx, msgs)
     await bot_app.bot.send_message(chat_id=chat_id, text=text, parse_mode=ParseMode.HTML, reply_markup=markup)
 
@@ -1340,6 +1824,109 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         )
         return
 
+    if ctx.state.step == "wait_sched_msg":
+        if msg.media_group_id:
+            gid = msg.media_group_id
+            ctx.album_buffers.setdefault(gid, []).append(msg)
+            if gid not in ctx.album_tasks:
+                ctx.album_tasks[gid] = asyncio.create_task(_flush_album(ctx, gid, msg.chat_id, context.application, for_schedule=True))
+            return
+        ctx.pending_sched_payload = serialize_bot_messages([msg])
+        ctx.pending_sched_groups = list(ctx.store.groups)
+        ctx.pending_sched_chat_id = msg.chat_id
+        ctx.state = WizardState()
+        await _refresh_dialogs(ctx)
+        text, markup = _build_sched_groups_page(ctx, 0)
+        await msg.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=markup)
+        return
+
+    if ctx.state.step == "wait_sched_interval":
+        if not ctx.pending_sched_payload or not ctx.pending_sched_groups:
+            ctx.state = WizardState()
+            await msg.reply_text("Schedule draft expired — open ⏰ Schedule from /start.")
+            return
+        try:
+            mins = parse_interval_input(raw)
+        except ValueError as exc:
+            await msg.reply_text(f"Invalid interval: {html.escape(str(exc))}")
+            return
+        nxt = compute_next_run_iso(
+            "interval",
+            interval_minutes=mins,
+            tz_offset_minutes=ctx.store.tz_offset_minutes,
+        )
+        sched = ScheduledMessage(
+            id=uuid.uuid4().hex[:6],
+            owner_chat_id=ctx.pending_sched_chat_id or msg.chat_id,
+            schedule_type="interval",
+            groups=list(ctx.pending_sched_groups),
+            payload=dict(ctx.pending_sched_payload),
+            next_run_at=nxt,
+            interval_minutes=mins,
+            tz_offset_minutes=ctx.store.tz_offset_minutes,
+        )
+        ctx.store.add_schedule(sched)
+        ctx.pending_sched_payload = None
+        ctx.pending_sched_groups = []
+        ctx.state = WizardState()
+        text, markup = _build_sched_detail(sched)
+        await msg.reply_text(f"✅ <b>Schedule Created!</b>\n\n{text}", parse_mode=ParseMode.HTML, reply_markup=markup)
+        return
+
+    if ctx.state.step == "wait_sched_daily":
+        if not ctx.pending_sched_payload or not ctx.pending_sched_groups:
+            ctx.state = WizardState()
+            await msg.reply_text("Schedule draft expired — open ⏰ Schedule from /start.")
+            return
+        try:
+            daily_t = parse_daily_time_input(raw)
+        except ValueError as exc:
+            await msg.reply_text(f"Invalid time: {html.escape(str(exc))}")
+            return
+        nxt = compute_next_run_iso(
+            "daily",
+            daily_time=daily_t,
+            tz_offset_minutes=ctx.store.tz_offset_minutes,
+        )
+        sched = ScheduledMessage(
+            id=uuid.uuid4().hex[:6],
+            owner_chat_id=ctx.pending_sched_chat_id or msg.chat_id,
+            schedule_type="daily",
+            groups=list(ctx.pending_sched_groups),
+            payload=dict(ctx.pending_sched_payload),
+            next_run_at=nxt,
+            daily_time=daily_t,
+            tz_offset_minutes=ctx.store.tz_offset_minutes,
+        )
+        ctx.store.add_schedule(sched)
+        ctx.pending_sched_payload = None
+        ctx.pending_sched_groups = []
+        ctx.state = WizardState()
+        text, markup = _build_sched_detail(sched)
+        await msg.reply_text(f"✅ <b>Schedule Created!</b>\n\n{text}", parse_mode=ParseMode.HTML, reply_markup=markup)
+        return
+
+    if ctx.state.step == "wait_sched_tz":
+        match = re.fullmatch(r"([+-]?)(\d{1,2})(?::(\d{2}))?", raw.strip())
+        if not match:
+            await msg.reply_text("Send offset like <code>+05:30</code> or <code>-04:00</code>:", parse_mode=ParseMode.HTML)
+            return
+        sign = -1 if match.group(1) == "-" else 1
+        hh, mm = int(match.group(2)), int(match.group(3) or "0")
+        if hh > 14 or mm > 59:
+            await msg.reply_text("Offset out of range (-14:00 to +14:00).")
+            return
+        offset = sign * (hh * 60 + mm)
+        ctx.store.set_tz_offset(offset)
+        ctx.state = WizardState()
+        text, markup = _build_schedule_hub(ctx)
+        await msg.reply_text(
+            f"✅ Timezone set to <code>{_format_tz_label(offset)}</code>!\n\n{text}",
+            parse_mode=ParseMode.HTML,
+            reply_markup=markup,
+        )
+        return
+
     # --- IDLE MODE: TREAT MESSAGE / MEDIA / ALBUM AS BROADCAST DRAFT ---
     logged_in, _ = await _is_user_logged_in(ctx)
     if not logged_in:
@@ -1373,6 +1960,105 @@ def _migrate_legacy_store(registry: AccessRegistry) -> None:
             shutil.move(str(legacy_path), str(target))
 
 
+async def _scheduler_loop(app: Application, rt: AppRuntime) -> None:
+    """Background worker that checks due ScheduledMessages across all allowed users every 20s."""
+    logger.info("Schedule runner started.")
+    while True:
+        try:
+            await asyncio.sleep(20)
+            now = datetime.now(timezone.utc)
+
+            # Collect all user IDs (owner + allowed + any persisted stores with schedules)
+            user_ids: set[int] = set()
+            if rt.registry.owner_id:
+                user_ids.add(rt.registry.owner_id)
+            for uid_str in rt.registry.allowed_users:
+                if uid_str.isdigit():
+                    user_ids.add(int(uid_str))
+            for uid_str in list_all_user_stores(USERS_DIR):
+                if uid_str.isdigit() and rt.registry.is_allowed(int(uid_str)):
+                    user_ids.add(int(uid_str))
+
+            for uid in user_ids:
+                ctx = rt.get_user_ctx(uid)
+                if not ctx.store.schedules:
+                    continue
+
+                due = [
+                    s
+                    for s in ctx.store.schedules
+                    if s.enabled and s.groups and datetime.fromisoformat(s.next_run_at) <= now
+                ]
+                if not due:
+                    continue
+
+                logged_in, _ = await _is_user_logged_in(ctx)
+                if not logged_in or not ctx.user_client:
+                    continue
+
+                for sched in due:
+                    # Advance next_run_at before sending to prevent double-firing
+                    sched.next_run_at = compute_next_run_iso(
+                        sched.schedule_type,
+                        interval_minutes=sched.interval_minutes,
+                        daily_time=sched.daily_time,
+                        tz_offset_minutes=sched.tz_offset_minutes,
+                        now_utc=now,
+                    )
+                    sched.last_run_at = now.isoformat()
+                    sched.run_count += 1
+                    ctx.store.save()
+
+                    if ctx.broadcast_lock.locked():
+                        logger.warning("Skipping schedule %s for user %s: broadcast lock busy", sched.id, uid)
+                        continue
+
+                    async with ctx.broadcast_lock:
+                        ctx.active_cancel = asyncio.Event()
+                        try:
+                            res = await broadcast_serialized_payload(
+                                ctx.user_client,
+                                app.bot,
+                                list(sched.groups),
+                                payload_data=sched.payload,
+                                min_delay=ctx.store.min_delay,
+                                max_delay=ctx.store.max_delay,
+                                cancel_event=ctx.active_cancel,
+                                sync_rev=ctx.store.sync_rev,
+                            )
+                        except Exception as exc:  # noqa: BLE001
+                            logger.exception("Scheduled broadcast %s failed", sched.id)
+                            try:
+                                await app.bot.send_message(
+                                    chat_id=sched.owner_chat_id,
+                                    text=f"⚠️ <b>Scheduled broadcast <code>{sched.id}</code> failed:</b> {html.escape(str(exc))}",
+                                    parse_mode=ParseMode.HTML,
+                                )
+                            except Exception:
+                                pass
+                            continue
+                        finally:
+                            ctx.active_cancel = None
+
+                    nxt_local = _format_next_run_local(sched.next_run_at, sched.tz_offset_minutes)
+                    try:
+                        await app.bot.send_message(
+                            chat_id=sched.owner_chat_id,
+                            text=(
+                                f"⏰ <b>Scheduled Broadcast Sent</b> (<code>{sched.id}</code>)\n"
+                                f"• Delivered: <b>{len(res.succeeded)} / {res.total}</b>\n"
+                                f"• Next run: <code>{nxt_local}</code>"
+                            ),
+                            parse_mode=ParseMode.HTML,
+                        )
+                    except Exception:
+                        pass
+        except asyncio.CancelledError:
+            break
+        except Exception:
+            logger.exception("Unexpected error in scheduler loop")
+
+
 async def _on_startup(app: Application) -> None:
     if os.getenv("ENABLE_WEB_UI", "true").strip().lower() != "false":
         start_web_ui_in_background()
@@ -1382,6 +2068,7 @@ async def _on_startup(app: Application) -> None:
 
     rt = AppRuntime(registry=registry)
     app.bot_data["rt"] = rt
+    rt.scheduler_task = asyncio.create_task(_scheduler_loop(app, rt))
 
     bot_me = await app.bot.get_me()
     if registry.owner_id:
@@ -1401,6 +2088,8 @@ async def _on_startup(app: Application) -> None:
 async def _on_shutdown(app: Application) -> None:
     rt: AppRuntime | None = app.bot_data.get("rt")
     if rt:
+        if rt.scheduler_task and not rt.scheduler_task.done():
+            rt.scheduler_task.cancel()
         for ctx in rt.sessions.values():
             if ctx.user_client:
                 await ctx.user_client.disconnect()
