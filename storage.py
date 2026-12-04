@@ -288,6 +288,7 @@ class GroupStore:
         self.min_delay = default_min_delay
         self.max_delay = default_max_delay
         self.tz_offset_minutes = 330  # Default IST (+05:30)
+        self.safety_accepted: bool = False
         self.groups: list[TargetGroup] = []
         self.schedules: list[ScheduledMessage] = []
         self.updated_at: str | None = None
@@ -308,6 +309,7 @@ class GroupStore:
         self.max_delay = float(data.get("max_delay", self.max_delay))
         if data.get("tz_offset_minutes") is not None:
             self.tz_offset_minutes = int(data["tz_offset_minutes"])
+        self.safety_accepted = bool(data.get("safety_accepted", False))
         self.updated_at = data.get("updated_at")
         self.groups = [
             TargetGroup(
@@ -370,6 +372,7 @@ class GroupStore:
             "min_delay": self.min_delay,
             "max_delay": self.max_delay,
             "tz_offset_minutes": self.tz_offset_minutes,
+            "safety_accepted": self.safety_accepted,
             "groups": [asdict(g) for g in self.groups],
             "schedules": [asdict(s) for s in self.schedules],
             "updated_at": self.updated_at,
@@ -410,6 +413,10 @@ class GroupStore:
     def set_api_credentials(self, api_id: int, api_hash: str) -> None:
         self.api_id = api_id
         self.api_hash = api_hash.strip()
+        self.save()
+
+    def set_safety_accepted(self, accepted: bool = True) -> None:
+        self.safety_accepted = accepted
         self.save()
 
     def set_string_session(self, session_str: str | None) -> None:

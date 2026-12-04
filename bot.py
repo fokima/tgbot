@@ -92,9 +92,41 @@ logger = logging.getLogger("tgbot")
 
 GROUPS_PER_PAGE = 8
 
-# Built-in Telegram Desktop open-source client keys (allows 1-step phone login with zero API setup)
-_DEFAULT_API_ID = int(os.getenv("TELEGRAM_API_ID", "2040"))
-_DEFAULT_API_HASH = os.getenv("TELEGRAM_API_HASH", "b18441a1ff607e10a989891a5462e627")
+# Optional fallback API credentials from environment (do NOT use public/leaked keys like 2040)
+_DEFAULT_API_ID: int | None = int(os.getenv("TELEGRAM_API_ID", "0")) or None
+_DEFAULT_API_HASH: str | None = os.getenv("TELEGRAM_API_HASH", "").strip() or None
+
+_CLIENT_DEVICE_MODEL = os.getenv("TELETHON_DEVICE_MODEL", "MacBook Pro").strip() or "MacBook Pro"
+_CLIENT_SYSTEM_VERSION = os.getenv("TELETHON_SYSTEM_VERSION", "macOS 14.5").strip() or "macOS 14.5"
+_CLIENT_APP_VERSION = os.getenv("TELETHON_APP_VERSION", "10.14.1").strip() or "10.14.1"
+
+
+def _parse_telethon_proxy() -> dict[str, Any] | None:
+    """Parse TELETHON_PROXY env var (socks5://user:pass@host:port or http://...)."""
+    raw = os.getenv("TELETHON_PROXY", "").strip()
+    if not raw:
+        return None
+    from urllib.parse import urlparse
+
+    parsed = urlparse(raw)
+    if not parsed.hostname or not parsed.port:
+        logger.warning("Ignoring invalid TELETHON_PROXY URL (missing host or port).")
+        return None
+    scheme = (parsed.scheme or "socks5").lower()
+    if scheme not in ("socks5", "socks4", "http"):
+        logger.warning("Unsupported TELETHON_PROXY scheme '%s'. Use socks5, socks4, or http.", scheme)
+        return None
+    proxy: dict[str, Any] = {
+        "proxy_type": scheme,
+        "addr": parsed.hostname,
+        "port": parsed.port,
+        "rdns": True,
+    }
+    if parsed.username:
+        proxy["username"] = parsed.username
+    if parsed.password:
+        proxy["password"] = parsed.password
+    return proxy
 
 
 @dataclass
@@ -182,14 +214,27 @@ def _unauthorized_prompt(rt: AppRuntime, user_id: int) -> tuple[str, InlineKeybo
     )
 
 
-async def _ensure_user_client(ctx: UserSessionContext) -> TelegramClient:
+async def _ensure_user_client(ctx: UserSessionContext) -> TelegramClient | None:
     """Connects or initializes this user's isolated Telethon client."""
     api_id = ctx.store.api_id or _DEFAULT_API_ID
     api_hash = ctx.store.api_hash or _DEFAULT_API_HASH
+    if not api_id or not api_hash:
+        return None
 
     if ctx.user_client is None:
         session = StringSession(ctx.store.string_session or "")
-        ctx.user_client = TelegramClient(session, api_id, api_hash)
+        proxy = _parse_telethon_proxy()
+        ctx.user_client = TelegramClient(
+            session,
+            api_id,
+            api_hash,
+            device_model=_CLIENT_DEVICE_MODEL,
+            system_version=_CLIENT_SYSTEM_VERSION,
+            app_version=_CLIENT_APP_VERSION,
+            lang_code="en",
+            system_lang_code="en-US",
+            proxy=proxy,
+        )
 
     if not ctx.user_client.is_connected():
         await ctx.user_client.connect()
@@ -722,6 +767,26 @@ def _prompt_phone_step(ctx: UserSessionContext) -> tuple[str, InlineKeyboardMark
     return text, InlineKeyboardMarkup(rows)
 
 
+def _safety_guide_prompt() -> tuple[str, InlineKeyboardMarkup]:
+    text = (
+        "🛡️ <b>How to Use This Bot Safely</b>\n\n"
+        "Please read these simple rules before using the bot to keep your Telegram account safe:\n\n"
+        "1️⃣ <b>Use your own API ID &amp; API Hash</b>\n"
+        "Get your own free keys from <a href='https://my.telegram.org'>my.telegram.org</a>. Never share them with anyone.\n\n"
+        "2️⃣ <b>Never type your login code in chat</b>\n"
+        "Always tap the on-screen keypad buttons to enter your OTP. Typing the code as a message can get your account banned.\n\n"
+        "3️⃣ <b>Use an older, real Telegram account</b>\n"
+        "Avoid brand-new accounts or virtual/VoIP numbers — Telegram bans them very quickly.\n\n"
+        "4️⃣ <b>Wait after logging in</b>\n"
+        "After a fresh login, wait a little while before sending your first broadcast.\n\n"
+        "5️⃣ <b>Keep safe delays &amp; don't spam</b>\n"
+        "Use a healthy delay between messages and only send to groups where you are allowed to post.\n\n"
+        "Tap <b>✅ I Agree</b> below to continue."
+    )
+    markup = InlineKeyboardMarkup([[InlineKeyboardButton("✅ I Agree", callback_data="safety:agree")]])
+    return text, markup
+
+
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     rt: AppRuntime = context.application.bot_data["rt"]
     user_id = update.effective_user.id if update.effective_user else None
@@ -735,6 +800,11 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
     ctx = rt.get_user_ctx(user_id)
     ctx.state = WizardState()
+    if not ctx.store.safety_accepted:
+        text, markup = _safety_guide_prompt()
+        await update.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=markup, disable_web_page_preview=True)
+        return
+
     text, markup = await _build_main_menu(rt, ctx)
     await update.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=markup)
 
@@ -893,9 +963,32 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         await _safe_edit(msg, text, markup)
         return
 
-    # --- 1-STEP LOGIN WIZARD ---
+    # --- SAFETY AGREEMENT ---
+    if data == "safety:agree":
+        ctx.store.set_safety_accepted(True)
+        await query.answer("Thank you! You can proceed now.")
+        text, markup = await _build_main_menu(rt, ctx)
+        await _safe_edit(msg, text, markup)
+        return
+
+    # --- PERSONAL LOGIN WIZARD ---
     if data == "login:start":
         await query.answer()
+        if not ctx.store.safety_accepted:
+            text, markup = _safety_guide_prompt()
+            await _safe_edit(msg, text, markup)
+            return
+        if not ctx.store.has_api_credentials():
+            ctx.state = WizardState(step="wait_api_id")
+            await _safe_edit(
+                msg,
+                "<b>Step 1/3: Your Telegram App API ID</b>\n\n"
+                "To keep your account safe, each user must use their own API credentials from "
+                "<a href='https://my.telegram.org'>my.telegram.org</a>.\n\n"
+                "Send your numeric <b>App api_id</b> (e.g. <code>12345678</code>):",
+                InlineKeyboardMarkup([[InlineKeyboardButton("❌ Cancel", callback_data="menu")]]),
+            )
+            return
         ctx.state = WizardState(step="wait_phone")
         kb = ReplyKeyboardMarkup(
             [
@@ -908,7 +1001,8 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         await context.bot.send_message(
             chat_id=msg.chat_id,
             text=(
-                "<b>1-Step Personal Login</b>\n\n"
+                "<b>Personal Account Login</b>\n\n"
+                f"Using your saved App API ID <code>{ctx.store.api_id}</code>.\n"
                 "Tap <b>📱 Share My Phone Number</b> below (or type your number with country code, e.g. <code>+919876543210</code>):"
             ),
             parse_mode=ParseMode.HTML,
@@ -1603,6 +1697,14 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
             phone = raw.replace(" ", "").replace("-", "")
 
         client = await _ensure_user_client(ctx)
+        if not client:
+            ctx.state = WizardState(step="wait_api_id")
+            await msg.reply_text(
+                "Missing API credentials. Please send your numeric <b>App api_id</b> from https://my.telegram.org first:",
+                parse_mode=ParseMode.HTML,
+                reply_markup=ReplyKeyboardRemove(),
+            )
+            return
         try:
             sent = await client.send_code_request(phone)
             ctx.state = WizardState(
@@ -1628,11 +1730,20 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         return
 
     if ctx.state.step == "wait_code":
-        cleaned = "".join(ch for ch in raw if ch.isdigit())
-        if cleaned:
-            ctx.state.code_digits = cleaned
-            text, markup = _keypad_markup(ctx.state.code_digits)
-            await msg.reply_text("Tap <b>✅ Submit</b> below to sign in:", parse_mode=ParseMode.HTML, reply_markup=markup)
+        try:
+            await msg.delete()
+        except Exception:  # noqa: BLE001
+            pass
+        text, markup = _keypad_markup(ctx.state.code_digits)
+        await context.bot.send_message(
+            chat_id=msg.chat_id,
+            text=(
+                "⚠️ <b>Never type your login code in Telegram chat</b> — Telegram flags and bans accounts when OTP codes are sent as messages.\n\n"
+                f"{text}"
+            ),
+            parse_mode=ParseMode.HTML,
+            reply_markup=markup,
+        )
         return
 
     if ctx.state.step == "wait_2fa":
